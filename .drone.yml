@@ -1,0 +1,189 @@
+kind: pipeline
+type: docker
+name: default
+
+# CI de PRs y pushes. No corre en tags (los tags los atiende publish-codeartifact, mas abajo).
+trigger:
+  event:
+    - pull_request
+    - push
+
+steps:
+  - name: tests
+    image: ruby:2.6.6
+    commands:
+      - gem install bundler:2.2.26
+      - bundle install
+      - bundle exec rspec -fd
+    when:
+      event:
+        - pull_request
+        - push
+
+---
+kind: pipeline
+type: docker
+name: publish-codeartifact
+
+# Plantilla Rankmi para publicar gemas en CodeArtifact (repo `gems`, dominio `rankmi`).
+# Parametros por gema (todo lo demas es identico): la imagen Ruby (ruby:2.6.6, 3 steps),
+# los comandos de install/test del step `build`, y la rama de release (main). El NOMBRE de la
+# gema y la VERSION salen del .gemspec: no se escriben aqui.
+#
+# Pool exclusivo para publicar: sus workers usan el instance profile con permiso de publicar en
+# CodeArtifact. REQUISITO DE INFRA: ese rol debe poder publicar en
+#   repository/rankmi/gems  y  package/rankmi/gems/ruby/*
+# (codeartifact:PublishPackageVersion, PutPackageMetadata, ReadFromRepository,
+#  GetRepositoryEndpoint, GetAuthorizationToken + sts:GetServiceBearerToken).
+node:
+  pool: packages
+
+# ESTANDAR RANKMI: nadie publica desde local ni por PR ni por push; solo al crear un tag.
+#   X.Y.Z        -> final. Solo desde la rama de release, siguiente paso del tag anterior,
+#                   mayor que lo publicado y igual a spec.version del .gemspec.
+#   X.Y.Z-beta.N -> beta. Desde cualquier rama; el .gemspec debe decir X.Y.Z.pre.beta.N
+#                   (RubyGems normaliza "-beta.N" a ".pre.beta.N").
+# El tag NUNCA lo crea el pipeline ni el PR: lo crea una persona.
+trigger:
+  event:
+    - tag
+  ref:
+    - 'refs/tags/[0-9]*.[0-9]*.[0-9]*'
+
+# Reglas de oro de Drone (no romper): cero barras invertidas, cero llave-dolar, variables sin llaves.
+steps:
+  - name: verify-tag
+    image: ruby:2.6.6
+    commands:
+      # Reglas offline, ANTES de instalar nada. Falla cerrado.
+      - git fetch -q --no-tags origin main:refs/remotes/origin/main || { echo "RELEASE RECHAZADO - no se pudo traer main"; exit 1; }
+      - git fetch -q --tags origin || { echo "RELEASE RECHAZADO - no se pudieron traer los tags"; exit 1; }
+      - |
+        cat > /tmp/verify-tag.rb <<'RB'
+        def fail!(m)
+          warn 'RELEASE RECHAZADO - ' + m
+          exit 1
+        end
+        n = '(0|[1-9][0-9]*)'
+        final = Regexp.new('^' + n + '[.]' + n + '[.]' + n + '$')
+        beta = Regexp.new('^' + n + '[.]' + n + '[.]' + n + '-beta[.]' + n + '$')
+        tag = ENV['DRONE_TAG'].to_s
+        is_beta = !beta.match(tag).nil?
+        fail!('el tag "' + tag + '" no es X.Y.Z (final) ni X.Y.Z-beta.N (beta). Sin prefijo v ni ceros a la izquierda.') unless final.match(tag) || is_beta
+        head = `git rev-parse HEAD`.strip
+        sha = ENV['DRONE_COMMIT_SHA'].to_s
+        fail!('el checkout (' + head[0, 7] + ') no es el commit del tag (' + sha[0, 7] + ')') if !sha.empty? && sha != head
+        gemspecs = Dir['*.gemspec']
+        fail!('se esperaba exactamente un .gemspec en la raiz, hay ' + gemspecs.size.to_s) unless gemspecs.size == 1
+        spec = Gem::Specification.load(gemspecs.first)
+        fail!('no se pudo cargar ' + gemspecs.first) if spec.nil?
+        fail!('el tag ' + tag + ' no coincide con spec.version (' + spec.version.to_s + '). Sube la version en el gemspec/version.rb antes de taguear.') unless Gem::Version.new(tag) == spec.version
+        puts 'tag ' + tag + ' -> ' + (is_beta ? 'BETA' : 'FINAL') + ' ' + spec.name + ' ' + spec.version.to_s + ' sobre ' + head[0, 7]
+        if is_beta
+          puts 'OK beta: formato y gemspec validos (la base se compara con lo publicado en verify-version)'
+          exit 0
+        end
+        system('git merge-base --is-ancestor HEAD refs/remotes/origin/main') || fail!('el commit de ' + tag + ' no esta en main. Una version final solo sale de main.')
+        parse = ->(s) { s.split('-').first.split('.').map(&:to_i) }
+        cur = parse.call(tag)
+        prevs = `git tag --list`.split(10.chr).select { |t| final.match(t) && t != tag }.map { |t| parse.call(t) }.select { |v| (v <=> cur) < 0 }.sort
+        prev = prevs.last || [0, 0, 0]
+        nxt = [[prev[0], prev[1], prev[2] + 1], [prev[0], prev[1] + 1, 0], [prev[0] + 1, 0, 0]]
+        fail!(tag + ' no es el siguiente paso del tag anterior ' + prev.join('.') + '. Validos: ' + nxt.map { |v| v.join('.') }.join(', ') + '.') unless nxt.include?(cur)
+        puts 'OK final: en main y siguiente paso de ' + prev.join('.')
+        RB
+      - ruby /tmp/verify-tag.rb
+
+  - name: build
+    image: ruby:2.6.6
+    # install, tests y build ejecutan codigo de terceros: corren ANTES de que exista el token de
+    # CodeArtifact, asi que nada de lo que se instale puede leerlo. No hay secrets aqui.
+    commands:
+      - gem install bundler:2.2.26
+      - bundle install
+      - bundle exec rspec -fd
+      # SOURCE_DATE_EPOCH = fecha del commit: el .gem sale igual si se reconstruye el mismo tag.
+      - export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+      - gem build *.gemspec
+      - ls *.gem | wc -l | grep -qx 1 || { echo "RELEASE RECHAZADO - se esperaba un unico .gem"; exit 1; }
+      - ls *.gem > .gem-file
+    depends_on:
+      - verify-tag
+
+  # Token de 15 min, solo en el workspace de este pipeline; se escribe por pipe para que el valor
+  # nunca aparezca en la linea de comandos ni en los logs. Se guarda como cabecera HTTP lista para
+  # curl -H @archivo.
+  - name: codeartifact-auth
+    image: amazon/aws-cli:2.44.7
+    commands:
+      - aws codeartifact get-repository-endpoint --domain rankmi --domain-owner 974989333858 --repository gems --format ruby --region us-west-2 --query repositoryEndpoint --output text > .ca-url
+      - |
+        aws codeartifact get-authorization-token --domain rankmi --domain-owner 974989333858 --region us-west-2 --duration-seconds 900 --query authorizationToken --output text | sed 's|^|Authorization: Bearer |' > .ca-header
+    depends_on:
+      - build
+
+  # Regla de "no menos al actual", contra lo que REALMENTE hay en CodeArtifact. Falla cerrado:
+  # si CodeArtifact no responde, no se publica. Solo consulta.
+  - name: verify-version
+    image: ruby:2.6.6
+    commands:
+      - |
+        cat > /tmp/verify-version.rb <<'RB'
+        require 'net/http'
+        def fail!(m)
+          warn 'RELEASE RECHAZADO - ' + m
+          exit 1
+        end
+        tag = ENV['DRONE_TAG'].to_s
+        spec = Gem::Specification.load(Dir['*.gemspec'].first)
+        name = spec.name
+        url = File.read('.ca-url').strip
+        fail!('.ca-url no es una URL https') unless url.start_with?('https://')
+        uri = URI(url + 'api/v1/dependencies?gems=' + name)
+        req = Net::HTTP::Get.new(uri)
+        req['Authorization'] = File.read('.ca-header').strip.sub('Authorization: ', '')
+        res = Net::HTTP.start(uri.host, uri.port, use_ssl: true) { |h| h.request(req) }
+        fail!('no se pudo leer CodeArtifact: HTTP ' + res.code) unless res.code == '200'
+        rows = Marshal.load(res.body)
+        versions = rows.select { |r| r[:name] == name }.map { |r| r[:number] }
+        finals = versions.map { |v| Gem::Version.new(v) }.reject(&:prerelease?)
+        max = finals.max || Gem::Version.new('0')
+        fail!(tag + ' (' + spec.version.to_s + ') ya existe en CodeArtifact (las versiones son inmutables).') if versions.include?(spec.version.to_s)
+        fail!('la version ' + spec.version.to_s + ' no es mayor que el ultimo final publicado (' + max.to_s + ').') unless spec.version.release > max
+        puts 'OK: ' + spec.version.to_s + ' es mayor que el ultimo final publicado (' + max.to_s + ') y no existe en CodeArtifact'
+        RB
+      - ruby /tmp/verify-version.rb
+    depends_on:
+      - codeartifact-auth
+
+  - name: publish
+    image: ruby:2.6.6
+    commands:
+      - GEM=$(cat .gem-file)
+      - CA_URL=$(cat .ca-url)
+      - CODE=$(curl -s -o .ca-resp -w '%{http_code}' -X POST -H @.ca-header --data-binary @"$GEM" "$CA_URL"api/v1/gems)
+      - |
+        case "$CODE" in
+          2*) echo "OK - $GEM publicado en CodeArtifact (HTTP $CODE)" ;;
+          409)
+            case "$DRONE_TAG" in
+              *-beta.*)
+                curl -fsS -H @.ca-header -o .ca-existing "$CA_URL"gems/"$GEM"
+                if [ "$(sha256sum < .ca-existing)" = "$(sha256sum < "$GEM")" ]; then echo "OK - la beta $GEM ya estaba publicada y es identica"; else echo "RELEASE RECHAZADO - $GEM ya existe en CodeArtifact con otro contenido"; exit 1; fi ;;
+              *) echo "RELEASE RECHAZADO - $GEM ya existe en CodeArtifact (HTTP 409)"; exit 1 ;;
+            esac ;;
+          *) echo "RELEASE RECHAZADO - CodeArtifact respondio HTTP $CODE"; head -c 300 .ca-resp; exit 1 ;;
+        esac
+    depends_on:
+      - verify-version
+
+  - name: cleanup
+    image: ruby:2.6.6
+    commands:
+      - rm -f .ca-url .ca-header .ca-resp .ca-existing .gem-file
+    when:
+      status:
+        - success
+        - failure
+    depends_on:
+      - publish
